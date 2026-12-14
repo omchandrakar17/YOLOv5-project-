@@ -295,13 +295,29 @@ function App() {
     if (mediaKind === "video") void analyzeVideo();
   }
 
-  useEffect(() => {
-    if (mediaKind !== "video" || !frameResults.length || !videoRef.current || !videoOverlayRef.current) return;
+  function seekToFrame(index: number) {
+    if (mediaKind !== "video" || !videoRef.current || !frameResults[index]) return;
+    const frame = frameResults[index];
+    setSelectedFrame(index);
     const video = videoRef.current;
-    const frame = frameResults[selectedFrame];
-    if (!frame) return;
-    video.currentTime = frame.timestamp;
-  }, [selectedFrame, frameResults, mediaKind]);
+    if (Math.abs(video.currentTime - frame.timestamp) > 0.05) {
+      video.currentTime = frame.timestamp;
+    }
+  }
+
+  function syncSelectedFrame(currentTime: number) {
+    if (!frameResults.length) return;
+    let nearestIndex = 0;
+    let nearestDistance = Number.POSITIVE_INFINITY;
+    frameResults.forEach((frame, index) => {
+      const distance = Math.abs(frame.timestamp - currentTime);
+      if (distance < nearestDistance) {
+        nearestDistance = distance;
+        nearestIndex = index;
+      }
+    });
+    setSelectedFrame((previous) => previous === nearestIndex ? previous : nearestIndex);
+  }
 
   useEffect(() => {
     if (mediaKind !== "video" || !videoRef.current || !videoOverlayRef.current) return;
@@ -446,7 +462,13 @@ function App() {
       media: file ? { name: file.name, type: file.type, sizeBytes: file.size } : null,
       processedAt: new Date().toISOString(),
       processingDurationMs: processingMs,
-      image: mediaKind === "image" ? { width: imageSize.width, height: imageSize.height, detections: imageDetections } : null,
+      image: mediaKind === "image" ? {
+        width: imageSize.width,
+        height: imageSize.height,
+        detectedObjects: uniqueImageCount,
+        categories: Object.fromEntries(categoryCounts),
+        detections: imageDetections,
+      } : null,
       video: mediaKind === "video" ? {
         durationSeconds: duration,
         sampleIntervalSeconds: sampleSeconds,
@@ -470,6 +492,10 @@ function App() {
     ];
     rows.push(["summary", "", "", "", "total_frame_level_detections", allDetections.length, "", "", "", ""]);
     rows.push(["summary", "", "", "", mediaKind === "video" ? "unique_tracked_objects" : "detected_objects", mediaKind === "video" ? uniqueTrackIds : uniqueImageCount, "", "", "", ""]);
+    if (mediaKind === "video") rows.push(["summary", "", "", "", "processed_frames", frameResults.length, "", "", "", ""]);
+    (mediaKind === "video" ? videoUniqueCounts : categoryCounts).forEach(([name, count]) => {
+      rows.push(["category", "", "", "", name, count, "", "", "", ""]);
+    });
     if (mediaKind === "image") {
       imageDetections.forEach((d) => rows.push(["image", "", "", "", d.className, d.confidence.toFixed(4), d.bbox[0].toFixed(1), d.bbox[1].toFixed(1), d.bbox[2].toFixed(1), d.bbox[3].toFixed(1)]));
     } else {
@@ -490,7 +516,8 @@ function App() {
       table{width:100%;border-collapse:collapse}th,td{text-align:left;padding:10px;border-bottom:1px solid #e7ebf0}
       </style></head><body><div class="header"><h1>VisionInsight AI — Detection Report</h1><p class="meta">${safeFileName} · ${escapeHtml(new Date().toLocaleString())}</p></div>
       <div class="grid"><div class="card"><strong>${mediaKind === "video" ? uniqueTrackIds : uniqueImageCount}</strong>${mediaKind === "video" ? "Unique tracked objects" : "Detected objects"}</div>
-      <div class="card"><strong>${allDetections.length}</strong>Frame-level detections</div><div class="card"><strong>${(processingMs / 1000).toFixed(2)} s</strong>Processing duration</div></div>
+      <div class="card"><strong>${allDetections.length}</strong>Frame-level detections</div>${mediaKind === "video" ? `<div class="card"><strong>${frameResults.length}</strong>Processed frames</div>` : ""}
+      <div class="card"><strong>${(processingMs / 1000).toFixed(2)} s</strong>Processing duration</div></div>
       <h2>Category breakdown</h2><table><thead><tr><th>Class</th><th>Count</th></tr></thead><tbody>${categoryText || "<tr><td colspan=\"2\">No detections</td></tr>"}</tbody></table>
       <h2>Model information</h2><p>Model: YOLOv5n ONNX · Confidence threshold: ${(confidence * 100).toFixed(0)}%</p></body></html>`;
     downloadBlob("visioninsight-summary-report.html", new Blob([summary], { type: "text/html" }));
@@ -624,7 +651,14 @@ function App() {
                 </div>
               ) : (
                 <div className="videoCompare">
-                  <video ref={videoRef} src={mediaUrl} controls onLoadedMetadata={(e) => setDuration(e.currentTarget.duration)} />
+                  <video
+                    ref={videoRef}
+                    src={mediaUrl}
+                    controls
+                    preload="metadata"
+                    onLoadedMetadata={(e) => setDuration(e.currentTarget.duration)}
+                    onTimeUpdate={(e) => syncSelectedFrame(e.currentTarget.currentTime)}
+                  />
                   {hasResults && <canvas className="videoOverlay" ref={videoOverlayRef} />}
                   {hasResults && selectedResult && (
                     <div className="frameBadge">{selectedResult.timestamp.toFixed(1)}s · Frame {selectedResult.frame}</div>
@@ -636,10 +670,10 @@ function App() {
 
           {mediaKind === "video" && frameResults.length > 0 && (
             <div className="timeline">
-              <button className="timelinePlay" onClick={() => setSelectedFrame((value) => (value + 1) % frameResults.length)} title="Next frame">
+              <button className="timelinePlay" onClick={() => seekToFrame((selectedFrame + 1) % frameResults.length)} title="Next frame">
                 <Play size={15} />
               </button>
-              <input type="range" min={0} max={frameResults.length - 1} value={selectedFrame} onChange={(e) => setSelectedFrame(Number(e.target.value))} />
+              <input type="range" min={0} max={frameResults.length - 1} value={selectedFrame} onChange={(e) => seekToFrame(Number(e.target.value))} />
               <span>{selectedResult ? `${selectedResult.timestamp.toFixed(1)}s` : "0.0s"} / {duration.toFixed(1)}s</span>
             </div>
           )}
@@ -658,7 +692,8 @@ function App() {
           <div className="statGrid">
             <article><span className="statIcon green"><Boxes size={18} /></span><div><small>{mediaKind === "video" ? "Unique tracked objects" : "Detected objects"}</small><strong>{mediaKind === "video" ? uniqueTrackIds : uniqueImageCount}</strong></div></article>
             <article><span className="statIcon blue"><Activity size={18} /></span><div><small>Frame-level detections</small><strong>{allDetections.length}</strong></div></article>
-            <article><span className="statIcon amber"><BarChart3 size={18} /></span><div><small>Object categories</small><strong>{categoryCounts.length}</strong></div></article>
+            {mediaKind === "video" && <article><span className="statIcon cyan"><Video size={18} /></span><div><small>Processed frames</small><strong>{frameResults.length}</strong></div></article>}
+            <article><span className="statIcon amber"><BarChart3 size={18} /></span><div><small>Object categories</small><strong>{mediaKind === "video" ? videoUniqueCounts.length : categoryCounts.length}</strong></div></article>
             <article><span className="statIcon violet"><Gauge size={18} /></span><div><small>Mean confidence</small><strong>{allDetections.length ? `${(allDetections.reduce((sum, d) => sum + d.confidence, 0) / allDetections.length * 100).toFixed(1)}%` : "0%"}</strong></div></article>
           </div>
 
@@ -696,7 +731,7 @@ function App() {
               <div className="frameChart">
                 {frameResults.map((frame, index) => {
                   const max = Math.max(...frameResults.map((item) => item.detections.length), 1);
-                  return <button key={frame.frame} title={`${frame.timestamp.toFixed(1)}s · ${frame.detections.length} detections`} className={selectedFrame === index ? "selected" : ""} onClick={() => setSelectedFrame(index)}><i style={{ height: `${Math.max(8, (frame.detections.length / max) * 100)}%` }} /></button>;
+                  return <button key={frame.frame} title={`${frame.timestamp.toFixed(1)}s · ${frame.detections.length} detections`} className={selectedFrame === index ? "selected" : ""} onClick={() => seekToFrame(index)}><i style={{ height: `${Math.max(8, (frame.detections.length / max) * 100)}%` }} /></button>;
                 })}
               </div>
               <div className="frameLegend"><span>0s</span><span>{duration.toFixed(1)}s</span></div>
@@ -732,10 +767,10 @@ function App() {
       {hasResults && (
         <section className="exports" id="exports">
           <div><p className="eyebrow">Reporting</p><h2>Export results</h2></div>
+          {error && <p className="exportError">{error}</p>}
           <div className="exportActions">
             {mediaKind === "image" && <button onClick={exportImage}><FileImage size={17} /><span>Annotated image<small>PNG</small></span></button>}
             {mediaKind === "video" && <button onClick={() => void exportVideo().catch((caught) => {
-              setStatus("error");
               setError(caught instanceof Error ? caught.message : "Annotated video export failed.");
             })}><Video size={17} /><span>Annotated video<small>WEBM</small></span></button>}
             <button onClick={exportJson}><FileJson size={17} /><span>Detection data<small>JSON</small></span></button>
