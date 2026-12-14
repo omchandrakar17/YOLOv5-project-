@@ -59,10 +59,13 @@ function App() {
   const [processingMs, setProcessingMs] = useState(0);
   const [showOverlay, setShowOverlay] = useState(true);
   const [selectedFrame, setSelectedFrame] = useState(0);
+  const [analyzedConfidence, setAnalyzedConfidence] = useState<number | null>(null);
+  const [recordsPage, setRecordsPage] = useState(0);
   const [dragging, setDragging] = useState(false);
   const imageCanvasRef = useRef<HTMLCanvasElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
   const videoOverlayRef = useRef<HTMLCanvasElement>(null);
+  const lastVideoUiSyncRef = useRef(0);
   const cancelRef = useRef(false);
 
   useEffect(() => () => {
@@ -81,6 +84,20 @@ function App() {
     allDetections.forEach((detection) => counts.set(detection.className, (counts.get(detection.className) ?? 0) + 1));
     return [...counts.entries()].sort((a, b) => b[1] - a[1]);
   }, [allDetections]);
+
+  const detectionRows = useMemo(() => mediaKind === "video"
+    ? frameResults.flatMap((frame) => frame.detections.map((d) => ({ frame, d })))
+    : imageDetections.map((d) => ({ frame: null, d })),
+  [mediaKind, frameResults, imageDetections]);
+  const recordsPageSize = 50;
+  const recordsPageCount = Math.max(1, Math.ceil(detectionRows.length / recordsPageSize));
+  const visibleRecords = detectionRows.slice(recordsPage * recordsPageSize, (recordsPage + 1) * recordsPageSize);
+  const frameChartResults = useMemo(() => {
+    const maxBars = 120;
+    if (frameResults.length <= maxBars) return frameResults;
+    const stride = Math.ceil(frameResults.length / maxBars);
+    return frameResults.filter((_, index) => index % stride === 0);
+  }, [frameResults]);
 
   const uniqueTrackIds = useMemo(() => {
     if (mediaKind !== "video") return 0;
@@ -101,6 +118,8 @@ function App() {
     for (const name of counts.values()) result.set(name, (result.get(name) ?? 0) + 1);
     return [...result.entries()].sort((a, b) => b[1] - a[1]);
   }, [frameResults]);
+  const thresholdUsed = analyzedConfidence ?? confidence;
+  const thresholdNeedsApply = analyzedConfidence !== null && analyzedConfidence !== confidence;
 
   function resetResult() {
     cancelRef.current = true;
@@ -110,6 +129,8 @@ function App() {
     setProcessStep("");
     setImageDetections([]);
     setFrameResults([]);
+    setRecordsPage(0);
+    setAnalyzedConfidence(null);
     setDuration(0);
     setProcessingMs(0);
   }
@@ -189,9 +210,20 @@ function App() {
     });
   }
 
+  useEffect(() => {
+    if (status !== "complete" || mediaKind !== "image" || !mediaUrl || !imageCanvasRef.current) return;
+    const image = new Image();
+    image.onload = () => {
+      if (imageCanvasRef.current) drawImageOverlay(imageCanvasRef.current, image, imageDetections);
+    };
+    image.onerror = () => setError("Could not render the annotated image preview.");
+    image.src = mediaUrl;
+  }, [status, mediaKind, mediaUrl, imageDetections, showOverlay]);
+
   async function analyzeImage() {
     if (!file || !mediaUrl) return;
     cancelRef.current = false;
+    setRecordsPage(0);
     setStatus("processing");
     setError("");
     setProgress(8);
@@ -209,10 +241,9 @@ function App() {
       const detections = await detectSource(image, image.naturalWidth, image.naturalHeight, confidence);
       if (cancelRef.current) return;
       setImageDetections(detections);
+      setAnalyzedConfidence(confidence);
       setProgress(88);
       setProcessStep("Generating analytics");
-      const canvas = imageCanvasRef.current;
-      if (canvas) drawImageOverlay(canvas, image, detections);
       setProgress(100);
       setProcessStep("Analysis complete");
       setProcessingMs(Math.round(performance.now() - started));
@@ -226,6 +257,7 @@ function App() {
   async function analyzeVideo() {
     if (!file || !mediaUrl) return;
     cancelRef.current = false;
+    setRecordsPage(0);
     setStatus("processing");
     setError("");
     setProgress(5);
@@ -280,6 +312,7 @@ function App() {
       }
 
       setSelectedFrame(0);
+      setAnalyzedConfidence(confidence);
       setProgress(100);
       setProcessStep("Tracking and analytics complete");
       setProcessingMs(Math.round(performance.now() - started));
@@ -316,6 +349,9 @@ function App() {
         nearestIndex = index;
       }
     });
+    const now = performance.now();
+    if (now - lastVideoUiSyncRef.current < 400) return;
+    lastVideoUiSyncRef.current = now;
     setSelectedFrame((previous) => previous === nearestIndex ? previous : nearestIndex);
   }
 
@@ -326,8 +362,10 @@ function App() {
     if (!frame) return;
     const video = videoRef.current;
     const draw = () => {
-      canvas.width = video.videoWidth || 1280;
-      canvas.height = video.videoHeight || 720;
+      const width = video.videoWidth || 1280;
+      const height = video.videoHeight || 720;
+      if (canvas.width !== width) canvas.width = width;
+      if (canvas.height !== height) canvas.height = height;
       const ctx = canvas.getContext("2d");
       if (!ctx) return;
       ctx.clearRect(0, 0, canvas.width, canvas.height);
@@ -458,7 +496,7 @@ function App() {
     const report = {
       platform: "VisionInsight AI",
       model: "YOLOv5n ONNX",
-      confidenceThreshold: confidence,
+      confidenceThreshold: thresholdUsed,
       media: file ? { name: file.name, type: file.type, sizeBytes: file.size } : null,
       processedAt: new Date().toISOString(),
       processingDurationMs: processingMs,
@@ -519,7 +557,7 @@ function App() {
       <div class="card"><strong>${allDetections.length}</strong>Frame-level detections</div>${mediaKind === "video" ? `<div class="card"><strong>${frameResults.length}</strong>Processed frames</div>` : ""}
       <div class="card"><strong>${(processingMs / 1000).toFixed(2)} s</strong>Processing duration</div></div>
       <h2>Category breakdown</h2><table><thead><tr><th>Class</th><th>Count</th></tr></thead><tbody>${categoryText || "<tr><td colspan=\"2\">No detections</td></tr>"}</tbody></table>
-      <h2>Model information</h2><p>Model: YOLOv5n ONNX · Confidence threshold: ${(confidence * 100).toFixed(0)}%</p></body></html>`;
+      <h2>Model information</h2><p>Model: YOLOv5n ONNX · Confidence threshold: ${(thresholdUsed * 100).toFixed(0)}%</p></body></html>`;
     downloadBlob("visioninsight-summary-report.html", new Blob([summary], { type: "text/html" }));
   }
 
@@ -590,6 +628,10 @@ function App() {
               <span>Confidence threshold <b>{Math.round(confidence * 100)}%</b></span>
               <input type="range" min="0.1" max="0.9" step="0.05" value={confidence} onChange={(e) => setConfidence(Number(e.target.value))} disabled={status === "processing"} />
               <div className="rangeLabels"><span>10%</span><span>90%</span></div>
+              <small className="settingHelp">
+                Filters out detections below this confidence. Lower values find more objects but may add false detections; higher values are stricter.
+                {thresholdNeedsApply && ` Current results use ${Math.round(thresholdUsed * 100)}%; analyze again to apply ${Math.round(confidence * 100)}%.`}
+              </small>
             </label>
             {mediaKind === "video" && (
               <label>
@@ -605,7 +647,7 @@ function App() {
           </div>
 
           <button className="primaryButton" onClick={analyze} disabled={!file || status === "processing"}>
-            {status === "processing" ? <><RefreshCw className="spin" size={17} /> Processing</> : <><ScanLine size={17} /> Analyze {mediaKind ?? "media"}</>}
+            {status === "processing" ? <><RefreshCw className="spin" size={17} /> Processing</> : <><ScanLine size={17} /> {hasResults ? "Re-analyze" : "Analyze"} {mediaKind ?? "media"}</>}
           </button>
           {status === "processing" && <button className="cancelButton" onClick={() => { cancelRef.current = true; setStatus("idle"); setProcessStep("Processing cancelled"); }}>Cancel processing</button>}
         </aside>
@@ -701,7 +743,7 @@ function App() {
             <article className="panel chartPanel">
               <div className="cardHeading"><div><small>Distribution</small><h3>Objects by category</h3></div><ChevronDown size={16} /></div>
               <div className="barChart">
-                {(mediaKind === "video" ? videoUniqueCounts : categoryCounts).slice(0, 8).map(([name, count], index) => {
+                {(mediaKind === "video" ? videoUniqueCounts : categoryCounts).map(([name, count], index) => {
                   const max = Math.max(...(mediaKind === "video" ? videoUniqueCounts : categoryCounts).map((item) => item[1]), 1);
                   return <div className="barRow" key={name}><span>{name}</span><div><i style={{ width: `${(count / max) * 100}%`, background: palette[index % palette.length] }} /></div><strong>{count}</strong></div>;
                 })}
@@ -715,7 +757,7 @@ function App() {
                 {[
                   { label: "High · 80–100%", min: 0.8, max: 1, color: "#27d7a3" },
                   { label: "Medium · 50–79%", min: 0.5, max: 0.8, color: "#65a6ff" },
-                  { label: "Low · threshold–49%", min: confidence, max: 0.5, color: "#ffbe55" },
+                  { label: `Low · ${Math.round(thresholdUsed * 100)}–49%`, min: thresholdUsed, max: 0.5, color: "#ffbe55" },
                 ].map((band) => {
                   const count = allDetections.filter((d) => d.confidence >= band.min && d.confidence < band.max).length;
                   const pct = allDetections.length ? (count / allDetections.length) * 100 : 0;
@@ -729,8 +771,9 @@ function App() {
             <article className="panel frameStats">
               <div className="cardHeading"><div><small>Timeline</small><h3>Frame-level activity</h3></div></div>
               <div className="frameChart">
-                {frameResults.map((frame, index) => {
-                  const max = Math.max(...frameResults.map((item) => item.detections.length), 1);
+                {frameChartResults.map((frame) => {
+                  const index = frame.frame - 1;
+                  const max = Math.max(...frameChartResults.map((item) => item.detections.length), 1);
                   return <button key={frame.frame} title={`${frame.timestamp.toFixed(1)}s · ${frame.detections.length} detections`} className={selectedFrame === index ? "selected" : ""} onClick={() => seekToFrame(index)}><i style={{ height: `${Math.max(8, (frame.detections.length / max) * 100)}%` }} /></button>;
                 })}
               </div>
@@ -744,10 +787,7 @@ function App() {
               <table>
                 <thead><tr><th>{mediaKind === "video" ? "Time" : "Object"}</th><th>Class</th><th>Confidence</th>{mediaKind === "video" && <th>Track ID</th>}<th>Bounding box</th></tr></thead>
                 <tbody>
-                  {(mediaKind === "video"
-                    ? frameResults.slice(-20).flatMap((frame) => frame.detections.map((d) => ({ frame, d })))
-                    : imageDetections.map((d) => ({ frame: null, d }))
-                  ).slice(0, 30).map(({ frame, d }, index) => (
+                  {visibleRecords.map(({ frame, d }, index) => (
                     <tr key={`${d.id}-${index}`}>
                       <td>{frame ? `${frame.timestamp.toFixed(1)}s · F${frame.frame}` : `#${index + 1}`}</td>
                       <td><span className="classDot" style={{ background: palette[index % palette.length] }} />{d.className}</td>
@@ -760,6 +800,14 @@ function App() {
                 </tbody>
               </table>
             </div>
+            {recordsPageCount > 1 && <div className="recordsPagination">
+              <span>Showing {recordsPage * recordsPageSize + 1}–{Math.min((recordsPage + 1) * recordsPageSize, detectionRows.length)} of {detectionRows.length}</span>
+              <div>
+                <button disabled={recordsPage === 0} onClick={() => setRecordsPage((page) => page - 1)}>Previous</button>
+                <span>Page {recordsPage + 1} of {recordsPageCount}</span>
+                <button disabled={recordsPage + 1 >= recordsPageCount} onClick={() => setRecordsPage((page) => page + 1)}>Next</button>
+              </div>
+            </div>}
           </article>
         </section>
       )}
