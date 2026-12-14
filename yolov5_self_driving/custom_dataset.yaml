@@ -1,0 +1,5 @@
+train: custom_dataset/images/train
+val:   custom_dataset/images/val
+
+nc: 4
+names: ['pedestrian', 'vehicle', 'road_sign', 'obstacle']
